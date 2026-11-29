@@ -5,7 +5,7 @@ SQL query activities used in Salesforce Marketing Cloud (SFMC) to unify HIL cons
 | Phase | What | Status | Folder |
 |---|---|---|---|
 | **1** | PDS (legacy consumer data) → Unified PDS | ✅ Built and running | [`pds/`](pds/) |
-| **2** | Unified PDS → CIAM (cidaas) format (`LEGACY_*` DEs), so legacy and CIAM consumers can be joined in SQL | 🚧 Built in SFMC, **not yet healthy**: automation paused, last run errored, `LEGACY_address` fix awaiting deploy. See [`ciam/README.md`](ciam/README.md). | [`ciam/`](ciam/) |
+| **2** | Unified PDS → CIAM (cidaas) format (`LEGACY_*` DEs), then **CIAM identity resolution**: legacy and CIAM consumers merged by email into `UNIFIED_*` DEs, CIAM audiences and reporting | 🚧 Built in SFMC, **not yet healthy**. `CIAM_Legacy_Data` is paused, its last run errored, and the `LEGACY_address` fix is awaiting deploy. `CIAM_IdentityResolution` is paused (last run completed) and has two High concerns (C18, C19). See [`ciam/README.md`](ciam/README.md). | [`ciam/`](ciam/) |
 
 Queries used by both phases (OneTrust consent, email suppression) live in [`shared/`](shared/).
 
@@ -33,10 +33,14 @@ pds/                                  Phase 1 – PDS unification
 shared/
   onetrust_consent/                   Latest OneTrust consent record per user, per brand
   suppression/                        Global email exclusion list (WebPower, OneTrust, SFMC)
-ciam/                                 Phase 2 – Unified PDS → CIAM format (automation CIAM_Legacy_Data)
-  01_profile/                         LEGACY_profile
-  02_interactions/                    LEGACY_interaction_<brand> (×6)
-  03_address_and_extended_profile/    LEGACY_address, LEGACY_extended_profile
+ciam/                                 Phase 2
+  01_profile/                         CIAM_Legacy_Data step 1: LEGACY_profile
+  02_interactions/                    CIAM_Legacy_Data step 2: LEGACY_interaction_<brand> (×6)
+  03_address_and_extended_profile/    CIAM_Legacy_Data step 3: LEGACY_address, LEGACY_extended_profile
+  01_identity_resolution/             CIAM_IdentityResolution steps 1–8 (runs after CIAM_Legacy_Data)
+  04_unified/                         CIAM_IdentityResolution steps 9–10: UNIFIED_profile, UNIFIED_interaction_*
+  05_brand_audiences/                 CIAM_IdentityResolution steps 12–14 (a/b/c stages, HNK/BM/Coors)
+  06_reporting/                       CIAM_IdentityResolution steps 15–19: Records_CIAM_*
 ```
 
 File names match the SFMC **query activity names** exactly. Some activities write to a target data extension (DE) with a different name; these are listed under [Naming gotchas](#naming-gotchas).
@@ -163,11 +167,17 @@ Legacy data is **not migrated 1:1 into CIAM**. It stays in SFMC, and new CIAM da
 
 This runs in the automation `CIAM_Legacy_Data` (3 steps, 9 queries), which reads phase 1's output.
 
+A second automation, **`CIAM_IdentityResolution`** (19 steps, 30 queries), then runs the same identity-resolution algorithm as phase 1 across `LEGACY_profile` **and** the CIAM `profile` DE:
+
+- Records are matched on email, and each person gets a new `unified_consumer_id` in the cross-source link table `CIAM_IdentityLink`.
+- From that it builds `UNIFIED_profile` and `UNIFIED_interaction_<brand>`, the CIAM brand audiences (Heineken, Birra Moretti, Coors) and `Records_CIAM_*` reporting.
+- See [Identity resolution](ciam/README.md#identity-resolution) for the step table, match keys, key stability and DE reference.
+
 ### Phase 2 design questions: what the SQL settles
 
 | Question (as originally posed) | Answer |
 |---|---|
-| Resolve CIAM identities into the **same** `Unified_Consumer_Key` space as PDS, or a separate one? | **Settled: separate.** Legacy rows keep the PDS `Unified_Consumer_Key` as `consumer_id`; CIAM data lives in its own DEs. No cross-source identity link is built. A crosswalk to the cidaas `sub` is an [open question](ciam/README.md#open-questions). |
-| Which match keys: email only, or also cidaas `sub` and phone? | **Not settled.** The SQL builds no matching. Email (lower-cased in `LEGACY_profile`) is the only shared field usable today. Phone formats don't align yet ([C6](ciam/README.md#concerns)). |
-| Survivorship between PDS and CIAM attributes when both exist | **Not settled.** Legacy attributes use phase 1 survivorship (one row per consumer), and nothing reconciles them with CIAM values. |
-| Does `shared/` need CIAM-specific additions? | **Partly answered.** The OneTrust `_Transformed` tables and exclusion list can be reused via email. No consent is reshaped into the CIAM format ([C2](ciam/README.md#concerns)), so nothing CIAM-specific exists yet. |
+| Resolve CIAM identities into the **same** `Unified_Consumer_Key` space as PDS, or a separate one? | **Settled: neither. A cross-source link table with a new key space.** `CIAM_IdentityLink` maps PDS unified keys (legacy) and cidaas `sub`s (CIAM) to a newly generated `unified_consumer_id`. `PDS_IdentityLink` is left untouched. |
+| Which match keys: email only, or also cidaas `sub` and phone? | **Settled: email only**, used **raw** (no lower-casing, trimming or blank-exclusion in `CIAM_MatchKeys`). Phone and cidaas `sub` aren't used. Normalisation is a High concern ([C19](ciam/README.md#concerns)). |
+| Survivorship between PDS and CIAM attributes when both exist | **Settled (profile level): the CIAM record wins the whole row**, then the most recent `updated_time`. Legacy values aren't used to fill gaps ([C21](ciam/README.md#concerns)). Interactions from both sources are kept. |
+| Does `shared/` need CIAM-specific additions? | **Answered: not so far.** CIAM audiences reuse the OneTrust `_Transformed` tables and `HIL_WebPower_ExclusionList` unchanged, joined on normalised email. No consent is reshaped into the CIAM format ([C2](ciam/README.md#concerns)), and `Consent_Status` is never filled ([C28](ciam/README.md#concerns)). |
