@@ -1,11 +1,11 @@
 # sfmc_hil_data_unification
 
-SQL query activities used in Salesforce Marketing Cloud (SFMC) to unify HIL consumer data into a single customer view, and to build brand email audiences and reporting on top of it.
+SQL query activities used in Salesforce Marketing Cloud (SFMC) to unify HIL consumer data into a single customer view, build brand email audiences and reporting on top of it, and reshape the legacy data into the CIAM (cidaas) format.
 
-| Phase | Source | Status | Folder |
+| Phase | What | Status | Folder |
 |---|---|---|---|
-| **1** | PDS (legacy consumer data) → Unified PDS | ✅ Built (this repo) | [`pds/`](pds/) |
-| **2** | CIAM (cidaas) data streamed into SFMC tables | 🔜 Planned | [`ciam/`](ciam/) |
+| **1** | PDS (legacy consumer data) → Unified PDS | ✅ Built and running | [`pds/`](pds/) |
+| **2** | Unified PDS → CIAM (cidaas) format (`LEGACY_*` DEs), so legacy and CIAM consumers can be joined in SQL | 🚧 Built in SFMC, **not yet healthy**: automation paused, last run errored, `LEGACY_address` fix awaiting deploy. See [`ciam/README.md`](ciam/README.md). | [`ciam/`](ciam/) |
 
 Queries used by both phases (OneTrust consent, email suppression) live in [`shared/`](shared/).
 
@@ -33,7 +33,10 @@ pds/                                  Phase 1 – PDS unification
 shared/
   onetrust_consent/                   Latest OneTrust consent record per user, per brand
   suppression/                        Global email exclusion list (WebPower, OneTrust, SFMC)
-ciam/                                 Phase 2 – CIAM (cidaas) unification (placeholder)
+ciam/                                 Phase 2 – Unified PDS → CIAM format (automation CIAM_Legacy_Data)
+  01_profile/                         LEGACY_profile
+  02_interactions/                    LEGACY_interaction_<brand> (×6)
+  03_address_and_extended_profile/    LEGACY_address, LEGACY_extended_profile
 ```
 
 File names match the SFMC **query activity names** exactly. Some activities write to a target data extension (DE) with a different name; these are listed under [Naming gotchas](#naming-gotchas).
@@ -73,7 +76,26 @@ Each query joins a source PDS table to `PDS_IdentityLink` and outputs the `Unifi
 | `PDS_Unified_Communication_Phone` | `PDS_Communication` | 1 | Strips `( ) - + space * = "` from the number and adds a SHA-256 hash. Keeps the most recently modified. |
 | `PDS_Unified_Consent_Event` | `PDS_Consent_Event` | all | Re-keyed only. For source `OTR372`, a deterministic `Consent_Event_Key` is generated (SHA-256 of consumer, channel, purpose, sub-level, status and date). |
 | `PDS_Unified_Affinity` | `PDS_Affinity_Key` | all | Re-keyed only. |
-| `PDS_Unified_Website_Engagament` | `PDS_Website_Engagament` | all | Re-keyed only. |
+| `PDS_Unified_Website_Engagament` | `PDS_Website_Engagament` | all | Re-keyed only. Note: does **not** output `Load_Date`, which phase 2 reads (see [ciam concern C4](ciam/README.md#concerns)). |
+
+#### `PDS_Unified_Consumer_Address` survivorship
+
+Phase 2's `LEGACY_address` inherits this logic directly, so its behaviour matters beyond phase 1.
+
+Rows with all of `Address_Line_1`, `Address_Line_2`, `Postal_Code`, `City` and `Region_Code` NULL are excluded first. Then, **per unified consumer, exactly one address is kept** (`ROW_NUMBER() … WHERE Rank = 1`), ranked by:
+
+1. Has a postcode (`Postal_Code IS NOT NULL`)
+2. Source is not `OTR372` (`Source <> 'OTR372'`)
+3. Has a city or region (`City IS NOT NULL OR Region_Code IS NOT NULL`)
+4. Most recent `COALESCE(Record_Modified_Date, Record_Created_Date)`, descending
+
+Limitations (documented only; the query is unchanged):
+
+- **NULL sources rank the same as `OTR372`.** `Source <> 'OTR372'` is not true when `Source` is NULL, so the CASE falls into the "is OTR372" branch.
+- ⚠️ **"Most recent" sorts alphabetically.** `Record_Created_Date` / `Record_Modified_Date` are stored as **text**, so it is only correct if the dates are ISO (`yyyy-mm-dd…`). With formats like `dd/mm/yyyy`, `31/01/2020` sorts after `01/12/2025`. **Check the actual format in the PDS DEs.**
+- **Empty strings count as populated.** `IS NOT NULL` treats `''` as having a value, so an address with `Postal_Code = ''` beats one with a real city but NULL postcode, and an all-blank row isn't excluded.
+- **Full ties have no final tie-breaker.** Two addresses equal on every criterion (including the same date) can swap between runs, so a consumer's address can flip back and forth. Suggested fix: add `Geographical_Location_Key` as the last `ORDER BY` item.
+- **Completeness beats recency.** An old address with a postcode wins over a newer one without, even if the consumer has moved.
 
 ### Step 10: OneTrust consent (`shared/onetrust_consent/`)
 
@@ -133,21 +155,19 @@ The stages map to audience DEs as follows: *All* = stage a, *OptIn_WithBounces* 
 
 ---
 
-## Phase 2: CIAM (cidaas), planned
+## Phase 2: Unified PDS → CIAM (cidaas) format
 
-cidaas CIAM data streams into SFMC tables. Phase 2 will apply the same approach to it and add it to the unified view. Expected structure, mirroring `pds/`:
+**Full documentation: [`ciam/README.md`](ciam/README.md)**, covering field mappings, the join key, affinity handling, consent, fixes, concerns and open questions.
 
-```
-ciam/
-  01_identity_resolution/
-  02_unified_tables/
-  03_brand_audiences/
-  04_reporting/
-```
+Legacy data is **not migrated 1:1 into CIAM**. It stays in SFMC, and new CIAM data lands in separate DEs. Phase 2 reshapes the `PDS_Unified_*` tables into the CIAM DE structure (`LEGACY_profile`, `LEGACY_interaction_<brand>`, `LEGACY_address`, `LEGACY_extended_profile`). A unified view can then be built by joining legacy and CIAM DEs in SQL.
 
-Open design questions for phase 2:
+This runs in the automation `CIAM_Legacy_Data` (3 steps, 9 queries), which reads phase 1's output.
 
-- Should CIAM identities be resolved into the **same** `Unified_Consumer_Key` space as PDS (a cross-source identity link), or into a separate one first?
-- Which match keys to use: email only, or also the cidaas `sub` / user ID and phone?
-- Survivorship between PDS and CIAM attributes when both exist.
-- Whether `shared/` (OneTrust consent, suppression) needs CIAM-specific additions.
+### Phase 2 design questions: what the SQL settles
+
+| Question (as originally posed) | Answer |
+|---|---|
+| Resolve CIAM identities into the **same** `Unified_Consumer_Key` space as PDS, or a separate one? | **Settled: separate.** Legacy rows keep the PDS `Unified_Consumer_Key` as `consumer_id`; CIAM data lives in its own DEs. No cross-source identity link is built. A crosswalk to the cidaas `sub` is an [open question](ciam/README.md#open-questions). |
+| Which match keys: email only, or also cidaas `sub` and phone? | **Not settled.** The SQL builds no matching. Email (lower-cased in `LEGACY_profile`) is the only shared field usable today. Phone formats don't align yet ([C6](ciam/README.md#concerns)). |
+| Survivorship between PDS and CIAM attributes when both exist | **Not settled.** Legacy attributes use phase 1 survivorship (one row per consumer), and nothing reconciles them with CIAM values. |
+| Does `shared/` need CIAM-specific additions? | **Partly answered.** The OneTrust `_Transformed` tables and exclusion list can be reused via email. No consent is reshaped into the CIAM format ([C2](ciam/README.md#concerns)), so nothing CIAM-specific exists yet. |
