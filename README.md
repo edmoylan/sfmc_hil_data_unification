@@ -5,7 +5,7 @@ SQL query activities used in Salesforce Marketing Cloud (SFMC) to unify HIL cons
 | Phase | What | Status | Folder |
 |---|---|---|---|
 | **1** | PDS (legacy consumer data) → Unified PDS | ✅ Built and running | [`pds/`](pds/) |
-| **2** | Unified PDS → CIAM (cidaas) format (`LEGACY_*` DEs), then **CIAM identity resolution**: legacy and CIAM consumers merged by email into `UNIFIED_*` DEs, CIAM audiences and reporting | 🚧 Built in SFMC, **not yet healthy**. `CIAM_Legacy_Data` is paused, its last run errored, and the `LEGACY_address` fix is awaiting deploy. `CIAM_IdentityResolution` is paused (last run completed) and has two High concerns (C18, C19). See [`ciam/README.md`](ciam/README.md). | [`ciam/`](ciam/) |
+| **2** | Unified PDS → CIAM (cidaas) format (`LEGACY_*` DEs), then **CIAM identity resolution**: legacy and CIAM consumers merged by email into `UNIFIED_*` DEs, CIAM audiences and reporting | 🚧 Built in SFMC, **not yet healthy**. `CIAM_Legacy_Data` is paused, its last run errored, and the `LEGACY_address` fix is awaiting deploy. `CIAM_IdentityResolution` is paused (last run completed). Consumers without an email need [`CIAM_MatchKeys_v2`](ciam/01_identity_resolution/CIAM_MatchKeys_v2.sql) (C19). See [`ciam/README.md`](ciam/README.md). | [`ciam/`](ciam/) |
 
 Queries used by both phases (OneTrust consent, email suppression) live in [`shared/`](shared/).
 
@@ -178,6 +178,6 @@ A second automation, **`CIAM_IdentityResolution`** (19 steps, 30 queries), then 
 | Question (as originally posed) | Answer |
 |---|---|
 | Resolve CIAM identities into the **same** `Unified_Consumer_Key` space as PDS, or a separate one? | **Settled: neither. A cross-source link table with a new key space.** `CIAM_IdentityLink` maps PDS unified keys (legacy) and cidaas `sub`s (CIAM) to a newly generated `unified_consumer_id`. `PDS_IdentityLink` is left untouched. |
-| Which match keys: email only, or also cidaas `sub` and phone? | **Settled: email only**, used **raw** (no lower-casing, trimming or blank-exclusion in `CIAM_MatchKeys`). Phone and cidaas `sub` aren't used. Normalisation is a High concern ([C19](ciam/README.md#concerns)). |
+| Which match keys: email only, or also cidaas `sub` and phone? | **Settled: email only.** Email is the consumer: unique and never changing. A group is therefore at most one legacy and one CIAM record. The deployed `CIAM_MatchKeys` uses the raw email and doesn't handle missing or blank emails. The proposed `CIAM_MatchKeys_v2` normalises emails and gives each consumer without one their own identity ([C19](ciam/README.md#concerns)). Phone and cidaas `sub` aren't used. |
 | Survivorship between PDS and CIAM attributes when both exist | **Settled (profile level): the CIAM record wins the whole row**, then the most recent `updated_time`. Legacy values aren't used to fill gaps ([C21](ciam/README.md#concerns)). Interactions from both sources are kept. |
 | Does `shared/` need CIAM-specific additions? | **Answered: not so far.** CIAM audiences reuse the OneTrust `_Transformed` tables and `HIL_WebPower_ExclusionList` unchanged, joined on normalised email. No consent is reshaped into the CIAM format ([C2](ciam/README.md#concerns)), and `Consent_Status` is never filled ([C28](ciam/README.md#concerns)). |
