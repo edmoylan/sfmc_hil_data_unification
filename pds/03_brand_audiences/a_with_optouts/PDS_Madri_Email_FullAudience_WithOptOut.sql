@@ -4,16 +4,11 @@ SELECT
   cp.Communication_Number AS Phone_Number,
   we.Brand_Code,
   c.First_Name,
-  ecm.Consent_Status,
   we.First_Madri_InteractionDate,
   ce.Consumer_Key as Unified_Consumer_Key
 FROM PDS_Unified_Communication_Email ce
 LEFT JOIN PDS_Unified_Communication_Phone cp
     ON ce.Consumer_Key = cp.Consumer_Key
-LEFT JOIN PDS_Global_EmailConsent ec
-    ON ce.Consumer_Key = ec.Consumer_Key
-LEFT JOIN PDS_Brand_EmailConsent_Madri ecm
-    ON ce.Consumer_Key = ecm.Consumer_Key
 INNER JOIN (
     SELECT 
         we.Consumer_Key,
