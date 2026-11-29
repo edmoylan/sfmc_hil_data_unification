@@ -4,7 +4,6 @@ SELECT
   cp.Communication_Number AS Phone_Number,
   we.Brand_Code,
   c.First_Name,
-  ech.Consent_Status,
   ce.Consumer_Key as Unified_Consumer_Key,
   CASE 
     WHEN am.Consumer_Key IS NOT NULL THEN 'True'
@@ -22,10 +21,6 @@ SELECT
 FROM PDS_Unified_Communication_Email ce
 LEFT JOIN PDS_Unified_Communication_Phone cp
     ON ce.Consumer_Key = cp.Consumer_Key
-LEFT JOIN PDS_Global_EmailConsent ec
-    ON ce.Consumer_Key = ec.Consumer_Key
-LEFT JOIN PDS_Brand_EmailConsent_Heineken ech
-    ON ce.Consumer_Key = ech.Consumer_Key
 INNER JOIN (
     SELECT 
         we.Consumer_Key,

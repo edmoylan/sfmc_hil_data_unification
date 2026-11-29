@@ -87,7 +87,7 @@ Each brand is built in three stages:
 
 | Step | Stage | Query pattern | Logic |
 |---|---|---|---|
-| 11 | a | `PDS_<Brand>_Email_FullAudience_WithOptOuts` | Unified email + phone + first name + brand consent. Restricted to consumers with website engagement for the brand's `Brand_Code` and records their first interaction date. Heineken also gets Music / Sports / Branding interest flags from `PDS_Unified_Affinity`. The audience `Consumer_Key` is the **email hash**; `Unified_Consumer_Key` is kept alongside. |
+| 11 | a | `PDS_<Brand>_Email_FullAudience_WithOptOuts` | Unified email + phone + first name (no consent filtering at this stage; opt-in is applied in stage b). Restricted to consumers with website engagement for the brand's `Brand_Code` and records their first interaction date. Heineken also gets Music / Sports / Branding interest flags from `PDS_Unified_Affinity`. The audience `Consumer_Key` is the **email hash**; `Unified_Consumer_Key` is kept alongside. |
 | 12 | b | `<Brand>_Email_FullAudience_OptIn_WithBounces` | Inner-joins to OneTrust: the email must be `CONFIRMED` in **both** the IRELANDMARKETING (global) and brand `_Transformed` tables. |
 | 13 | – | `HIL_WebPower_ExclusionList` (`shared/suppression/`) | Union of all suppressions: WebPower global opt-outs, spam complaints and bounces; OneTrust global opt-outs and rejects; SFMC Bounce, Complaints, Unsubscribes, held subscribers and tracking audits; and WebPower engagement unsubscribes, spam and bounces. Uses Update. |
 | 14 | c | `<Brand>_Email_FullAudience` | Stage b minus anything on the exclusion list. **This is the sendable audience.** |
@@ -125,7 +125,7 @@ The stages map to audience DEs as follows: *All* = stage a, *OptIn_WithBounces* 
 
 ## Known issues / limitations
 
-- ⚠️ **Beamish consent bug (likely):** `PDS_Beamish_Email_FullAudience_WithOptOuts` filters on Beamish (`B0534`) but joins `PDS_Brand_EmailConsent_BirraMoretti` for `Consent_Status`. This looks like a copy-paste slip and should probably join a Beamish consent DE.
+- **`Consent_Status` is no longer populated.** The `_WithOptOuts` queries no longer join `PDS_Global_EmailConsent` / `PDS_Brand_EmailConsent_*`. Stage b and c queries still select `Consent_Status`, so the field must stay on the target DEs; it will just be empty.
 - **Email-only matching.** Phone numbers and names are not used to link records.
 - **Transitive merge depth.** Step 3 resolves one extra hop. Long chains of records linked through different emails (A–B via one email, B–C via another, C–D…) may not fully collapse into one group in a single run.
 - **One email per unified consumer.** `PDS_Unified_Communication_Email` keeps only the most recent address, so other addresses for the same person are not carried into audiences.
