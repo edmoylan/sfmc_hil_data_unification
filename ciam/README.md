@@ -146,7 +146,7 @@ Steps 1–8 live in [`01_identity_resolution/`](01_identity_resolution/) and mir
 
 | Step | Query | Action | Target DE primary key | What it does |
 |---|---|---|---|---|
-| 1 | `CIAM_MatchKeys` | Overwrite | `consumer_id` + `Match_Key` | `UNION` of `LEGACY_profile` and CIAM `profile`: one row per consumer with their **raw `email`** as `Match_Key` |
+| 1 | `CIAM_MatchKeys` | Overwrite | `consumer_id` + `Match_Key` | `UNION ALL` of `LEGACY_profile` and CIAM `profile`: one row per consumer. `Match_Key` is the normalised email (`LOWER(LTRIM(RTRIM()))`), or `'noemail:' + consumer_id` when there's no usable email. |
 | 2 | `CIAM_InitialIdentity` | Overwrite | `consumer_id` + `Group_ID` | Self-join on `Match_Key`. Each consumer's `group_id` is the lowest `consumer_id` sharing their email. |
 | 3 | `CIAM_MergedIdentities` | Overwrite | `consumer_id` + `Computed_Group` | Follows one more hop (`group_id` of `group_id`) to get `computed_group` |
 | 4 | `CIAM_DistinctGroups` | Overwrite | `Computed_Group` | Distinct groups |
@@ -177,44 +177,42 @@ There are **no CIAM audiences or `UNIFIED_interaction_*` queries for Orchard Thi
 
 **Business rule: email is the consumer.** Each email belongs to exactly one consumer and never changes. Within each source, every record has its own email, so a group can hold **at most two records**: one legacy and one CIAM record with the same email.
 
-| | CIAM identity resolution (deployed `CIAM_MatchKeys`) | Proposed `CIAM_MatchKeys_v2` | PDS phase 1 (`PDS_MatchKeys`) | CIAM audiences (step 12) |
-|---|---|---|---|---|
-| Fields matched | **Email only.** No cidaas `sub`, no phone. | Email only | Email only | n/a, one row per email |
-| Normalisation | **None.** Raw `email` from both sources. (Legacy emails were lower-cased in phase 1; CIAM emails are as received.) | `LOWER(LTRIM(RTRIM()))`, the same as the audiences | `LOWER()` | `LOWER(LTRIM(RTRIM()))` |
-| NULL email | Can't be stored (`Match_Key` is a NOT NULL key field), so these consumers are **left out** of identity resolution | Own identity: `Match_Key = 'noemail:' + consumer_id` | Excluded | Excluded |
-| Blank / whitespace / invalid email | **Kept as is.** All blank-email consumers would share one match key and be merged. | Own identity (`'noemail:' + consumer_id`) | Kept as is | Excluded (`LIKE '%_@_%._%'`) |
-| Hashing | None | None | None | SHA-256 → `Consumer_Key`, same format as phase 1 audiences |
+| | CIAM identity resolution (`CIAM_MatchKeys`) | PDS phase 1 (`PDS_MatchKeys`) | CIAM audiences (step 12) |
+|---|---|---|---|
+| Fields matched | **Email only.** No cidaas `sub`, no phone. | Email only | n/a, one row per email |
+| Normalisation | `LOWER(LTRIM(RTRIM()))`, the same as the audiences | `LOWER()` | `LOWER(LTRIM(RTRIM()))` |
+| NULL email | Own identity: `Match_Key = 'noemail:' + consumer_id` | Excluded | Excluded |
+| Blank / whitespace / invalid email | Own identity: `'noemail:' + consumer_id` | Kept as is | Excluded (`LIKE '%_@_%._%'`) |
+| Hashing | None | None | SHA-256 → `Consumer_Key`, same format as phase 1 audiences |
 
-SFMC compares text **case-insensitively** and ignores trailing spaces in `=`, so differences in casing and trailing whitespace don't stop matches today. **Empty and missing emails do matter**; see [Consumers without an email](#consumers-without-an-email) and [C19](#concerns).
+SFMC compares text **case-insensitively** and ignores trailing spaces in `=`. Combined with the normalisation above, the same email always produces the same match key.
 
 Each source record contributes exactly **one** match key: `CIAM_MatchKeys`, `CIAM_InitialIdentity`, `CIAM_MergedIdentities` and `CIAM_IdentityLink` all hold 230,640 rows. A group is therefore simply "the records sharing one email". The **transitive-merge depth** limit of the PDS algorithm (step 3 resolves one extra hop) can't bite. It would matter only if a second match key (phone, cidaas `sub`) were added.
 
 ### Consumers without an email
 
-Email is the identity, so a consumer with no usable email (NULL, blank, whitespace-only, or not email-shaped such as `n/a`) **can't be matched to anyone and must be a separate person**.
+Email is the identity, so a consumer with no usable email (NULL, blank, whitespace-only, or not email-shaped such as `n/a`) **can't be matched to anyone and must be a separate person**. The deployed [`CIAM_MatchKeys.sql`](01_identity_resolution/CIAM_MatchKeys.sql) handles this:
 
-- **Deployed query:**
-  - NULL emails can't be written to `CIAM_MatchKeys`. These consumers never get a link, and `UNIFIED_*` falls back to their source ID. That is the likely cause of the 33 records missing from `CIAM_MatchKeys`.
-  - A blank email (`''`) would be stored. Every blank-email consumer would then share one match key, and so one unified key, merging unrelated people.
-  - **Checked 29 Nov 2026:** `SELECT Match_Key, COUNT(*) FROM CIAM_MatchKeys GROUP BY Match_Key HAVING COUNT(*) > 2` returned **no rows**. No such merged group exists today, so **no cleanup is needed**.
-- **Proposed [`CIAM_MatchKeys_v2.sql`](01_identity_resolution/CIAM_MatchKeys_v2.sql):**
-  - It gives each such consumer a match key that can never equal a real email or another consumer's key: `'noemail:' + consumer_id`.
-  - Steps 2–8 are unchanged. Each of these consumers forms a group of one, gets their own `NEWID()` key in step 6, and keeps it on later runs through `CIAM_IdentityLink`.
-  - Downstream, they get their own `UNIFIED_profile` row, and their interactions attach to them. Email audiences still exclude them, because step 12 requires a valid email.
-  - To treat only NULL and blank as "no email", and let invalid values match as they are, remove the `NOT LIKE` line.
+- It gives each such consumer a match key that can never equal a real email or another consumer's key: `'noemail:' + consumer_id`.
+- Steps 2–8 need no special handling. Each of these consumers forms a group of one, gets their own `NEWID()` key in step 6, and keeps it on later runs through `CIAM_IdentityLink`.
+- Downstream, they get their own `UNIFIED_profile` row, and their interactions attach to them. Email audiences still exclude them, because step 12 requires a valid email.
+- To treat only NULL and blank as "no email", and let invalid values match as they are, remove the `NOT LIKE` line.
 
-**Deploying `CIAM_MatchKeys_v2`:**
-1. Run this check first. It finds records whose emails differ only by leading spaces; such records are currently separate but would merge under v2:
+**What the previous version did** (the version in the screenshots; the DE counts in this README were taken under it, and it is kept in git history):
+- It used the raw email.
+- NULL emails couldn't be written to the NOT NULL `Match_Key`, so those consumers never got a link and `UNIFIED_*` fell back to their source ID. That is the likely cause of the 33 records missing from `CIAM_MatchKeys`.
+- A blank email would have merged every blank-email consumer into one person. **Checked 29 Nov 2026:** `SELECT Match_Key, COUNT(*) FROM CIAM_MatchKeys GROUP BY Match_Key HAVING COUNT(*) > 2` returned **no rows**. No such group exists, so **no cleanup is needed**.
+
+**Checks after the next run of the current version:**
+1. `CIAM_MatchKeys`, `CIAM_IdentityLink` and `UNIFIED_profile` should have grown by roughly the number of NULL-email consumers (about 33). Existing groups shouldn't change.
+2. No consumer should have more than one link. If the new normalisation merged two records that previously had different keys (for example, emails that differed only by leading spaces), a consumer would have two links and step 7 would fail ([C18](#concerns)):
    ```sql
-   SELECT LOWER(LTRIM(RTRIM(Match_Key))) AS normalised_key, COUNT(*) AS consumers
-   FROM CIAM_MatchKeys
-   GROUP BY LOWER(LTRIM(RTRIM(Match_Key)))
-   HAVING COUNT(*) > 2 OR COUNT(DISTINCT Match_Key) > 1
+   SELECT consumer_id, COUNT(*) AS links
+   FROM CIAM_IdentityLink
+   GROUP BY consumer_id
+   HAVING COUNT(*) > 1
    ```
-   If it returns no rows, the switch can't re-key anyone; see [C18](#concerns) for what to do if it does.
-2. Replace the SQL of the `CIAM_MatchKeys` query activity with the v2 query.
-3. Run the automation. Expect `CIAM_MatchKeys`, `CIAM_IdentityLink` and `UNIFIED_profile` to grow by roughly the number of NULL-email consumers (about 33). No existing group should change.
-4. Rerun the `HAVING COUNT(*) > 2` check from above. It should still return nothing.
+3. Rerun `SELECT Match_Key, COUNT(*) FROM CIAM_MatchKeys GROUP BY Match_Key HAVING COUNT(*) > 2`. It should still return no rows.
 
 **Subscriber keys line up across phases.** Phase 1 and CIAM audiences both use `Consumer_Key` = lower-case hex SHA-256 of the lower-cased email. The same person therefore gets the same `Consumer_Key` in both, provided their email has no stray whitespace (CIAM trims, phase 1 doesn't).
 
@@ -224,7 +222,7 @@ Email is the identity, so a consumer with no usable email (NULL, blank, whitespa
 2. **Existing groups:** on the next run, `CIAM_GroupMapping` finds the key through the members' `CIAM_IdentityLink` rows and reuses it (`MIN(unified_consumer_id)` if several).
 3. `CIAM_IdentityLink` uses **Update**, so links persist between runs, and `unified_Date` keeps the date the consumer was first linked.
 
-**Is this the `LEGACY_address` problem?** No. `NEWID()` runs only when no key exists yet, and its result is persisted and reused. Emails are unique and never change, so a group's membership only ever **grows**: a CIAM record joins an existing legacy record, or the other way round. The newcomer has no link yet and simply inherits the existing key. **A person therefore keeps the same unified key on every daily run.** The only way two already-keyed records could end up in one group is a change to how match keys are built, such as deploying `CIAM_MatchKeys_v2`. The pre-deploy check above covers that ([C18](#concerns)).
+**Is this the `LEGACY_address` problem?** No. `NEWID()` runs only when no key exists yet, and its result is persisted and reused. Emails are unique and never change, so a group's membership only ever **grows**: a CIAM record joins an existing legacy record, or the other way round. The newcomer has no link yet and simply inherits the existing key. **A person therefore keeps the same unified key on every daily run.** The only way two already-keyed records could end up in one group is a change to how match keys are built, such as the switch to the normalised `CIAM_MatchKeys`. The duplicate-link check above covers that ([C18](#concerns)).
 
 `CIAM_AllGroups` outputs the date as `date_added`, but its DE field is `Unified_Date` (default: current date). The preserved date is therefore discarded, and new link rows get the current date ([C26](#concerns)). Phase 1 `PDS_AllGroups` has the same alias.
 
@@ -291,7 +289,7 @@ From the DE screenshots (record counts as shown on 29 Nov 2026). 🔑 = primary 
 | `MatchKeys` = `InitialIdentity` = `MergedIdentities` = `IdentityLink` = 230,640 | ✅ One match key and one link per consumer. No duplicate links yet. |
 | `DistinctGroups` = `GroupMapping` = `AllGroups` = 226,202 | ✅ About 4,400 records were merged into someone else's group |
 | `IdentityLink_Intermediate` 230,634 vs `IdentityLink` 230,640 | ✅ 6 consumers were new on that run |
-| `profile` 6,679 + `LEGACY_profile` 223,994 = 230,673 vs `MatchKeys` 230,640 | ⚠️ **33 records missing** from identity resolution. These are most likely NULL-email consumers that can't be stored in the NOT NULL `Match_Key`; `CIAM_MatchKeys_v2` includes them ([Consumers without an email](#consumers-without-an-email)). The `LEGACY_profile` count comes from an earlier screenshot. |
+| `profile` 6,679 + `LEGACY_profile` 223,994 = 230,673 vs `MatchKeys` 230,640 | ⚠️ **33 records missing** from identity resolution. These are most likely NULL-email consumers that the previous `CIAM_MatchKeys` couldn't store. The current version includes them ([Consumers without an email](#consumers-without-an-email)). The `LEGACY_profile` count comes from an earlier screenshot. |
 | No `Match_Key` shared by more than 2 records (query run 29 Nov 2026) | ✅ No blank-email "super group". Consistent with the rule that each email is one consumer (at most one legacy + one CIAM record). |
 | `UNIFIED_profile` 226,203 vs 226,202 groups | ⚠️ One extra row. Consistent with Update never deleting rows for retired keys ([C20](#concerns)). |
 | `UNIFIED_interaction_coors` 166,071 = 165,784 legacy + 287 CIAM | ✅ Exact |
@@ -302,7 +300,8 @@ From the DE screenshots (record counts as shown on 29 Nov 2026). 🔑 = primary 
 
 The folder contained `.sql` exports as well as screenshots. Every line visible in a screenshot matches its export exactly, so the exports were copied byte for byte rather than retyped, and **no `[UNREADABLE]` markers were needed**.
 
-- **Fully verified against the screenshots** (the whole query was visible): all 8 identity-resolution queries, the three `…_CIAM_FullAudience` queries and `Records_CIAM_ByCampaign_PDSupdate`.
+- **Fully verified against the screenshots** (the whole query was visible): the three `…_CIAM_FullAudience` queries, `Records_CIAM_ByCampaign_PDSupdate`, and 7 of the 8 identity-resolution queries.
+- **`CIAM_MatchKeys.sql`** holds the **currently deployed** version (normalised email, `'noemail:'` identities). The screenshots show the previous version, which is kept in git history.
 - **Partly verified.** The screenshots show only lines 1–17/18, so the remaining lines come **from the export alone**:
   - `UNIFIED_profile` and the three `UNIFIED_interaction_*` queries.
   - The three `_WithOptOuts` queries. Line 15 is also cut off on the right; the export shows it ends `AS Consumer_Key,`.
@@ -440,8 +439,8 @@ These are risks of data loss, wrong audiences, consent / GDPR problems, or broke
 
 | # | Priority | File(s) | Concern | Why it matters | Recommended fix |
 |---|---|---|---|---|---|
-| C18 | 🟡 Low | `CIAM_IdentityLink` DE (primary key `consumer_id` + `unified_consumer_id`, Update), `01_identity_resolution/CIAM_GroupMapping.sql`, `CIAM_IdentityLink_Intermediate.sql` | **Two already-keyed records merging would leave duplicate links** | Emails are unique and never change, so in normal running a group only gains members **without** a key, and keys stay stable. Two records that already have *different* keys can only end up in one group if the way match keys are built changes. One example is deploying `CIAM_MatchKeys_v2` when two records' emails differ only by leading spaces. In that case `GroupMapping` keeps `MIN()` of the two keys. Because the link table's primary key includes `unified_consumer_id`, Update **adds** a second link row instead of replacing the old one. The next run would then produce two rows for that consumer in `CIAM_IdentityLink_Intermediate` (primary key `consumer_id`) and fail with a primary-key violation. | Run the pre-deploy check in [Consumers without an email](#consumers-without-an-email) before changing match-key logic. If it returns rows, remove the losing key's rows from `CIAM_IdentityLink` and `UNIFIED_*` before the first run. As hygiene, consider making `consumer_id` alone the primary key of `CIAM_IdentityLink`, so a consumer can never hold two links. |
-| C19 | 🟠 Medium | `01_identity_resolution/CIAM_MatchKeys.sql` | **Consumers without a usable email aren't handled** | Email is the identity, so a consumer without one must be a separate person. Today, **NULL** emails can't be stored in the NOT NULL `Match_Key`. Those consumers are left out of identity resolution, get no link, and appear in `UNIFIED_*` under their source ID, a different key space (likely the 33 missing records). A **blank** email *would* be stored, and every blank-email consumer would share one match key and **merge into one person**. The 29 Nov 2026 check found **no such group**, so the impact today is limited to the NULL-email consumers, but nothing prevents it in future. The match key also isn't trimmed or lower-cased, unlike the audiences (casing and trailing spaces are harmless in SFMC; leading spaces aren't). | Deploy [`CIAM_MatchKeys_v2.sql`](01_identity_resolution/CIAM_MatchKeys_v2.sql) as the new SQL of the `CIAM_MatchKeys` activity. It normalises valid emails and gives every consumer without a usable email their own key, `'noemail:' + consumer_id`. Follow the deployment steps in [Consumers without an email](#consumers-without-an-email). |
+| C18 | 🟡 Low | `CIAM_IdentityLink` DE (primary key `consumer_id` + `unified_consumer_id`, Update), `01_identity_resolution/CIAM_GroupMapping.sql`, `CIAM_IdentityLink_Intermediate.sql` | **Two already-keyed records merging would leave duplicate links** | Emails are unique and never change, so in normal running a group only gains members **without** a key, and keys stay stable. Two records with *different* keys can only end up in one group if the way match keys are built changes. The switch to the normalised `CIAM_MatchKeys` was such a change: two records whose emails differed only by leading spaces would now merge. `GroupMapping` keeps `MIN()` of the keys, and because the link table's primary key includes `unified_consumer_id`, Update **adds** a second link row instead of replacing the old one. The next run would then produce two rows for that consumer in `CIAM_IdentityLink_Intermediate` (primary key `consumer_id`) and fail with a primary-key violation. | After the next run, run the duplicate-link check in [Consumers without an email](#consumers-without-an-email). If it returns rows, remove the losing key's rows from `CIAM_IdentityLink` and `UNIFIED_*`. As hygiene, consider making `consumer_id` alone the primary key of `CIAM_IdentityLink`, so a consumer can never hold two links. |
+| C19 | ✅ Resolved | `01_identity_resolution/CIAM_MatchKeys.sql` | **Consumers without a usable email** (*resolved by the current `CIAM_MatchKeys`*) | The previous version used the raw email. NULL-email consumers couldn't be stored, so they were left out of identity resolution (likely the 33 missing records), and blank emails would have merged into one person (none found, 29 Nov 2026). The deployed query now normalises emails and gives each consumer without a usable email their own identity (`'noemail:' + consumer_id`). | Run the checks in [Consumers without an email](#consumers-without-an-email) after the next run. |
 | C20 | 🟠 Medium | `04_unified/UNIFIED_profile.sql` (Update, primary key `consumer_id`), `04_unified/UNIFIED_interaction_*.sql` (Update, primary key `interaction_id` + `unified_consumer_id`) | **Key changes leave stale profile rows and duplicate interactions** | When a person's unified key changes (rare, since emails are fixed; see C18), new rows are inserted under the new key and the old ones are **never removed**. Interactions are then counted twice, "ghost" profiles stay in `UNIFIED_profile` (already 226,203 rows vs 226,202 groups), and first-interaction dates and person counts in reporting are inflated. As with C3, **deletions never propagate**: a consumer erased in CIAM or PDS stays in `UNIFIED_*` indefinitely. Audiences de-duplicate by email, which limits duplicate sends but not wrong counts. | Make `interaction_id` alone the primary key of `UNIFIED_interaction_*` (plus a source column if IDs could collide across sources). Alternatively, switch `UNIFIED_*` to Overwrite with a row-count guard (C1). Add an erasure process, and reconcile current counts. |
 | C21 | 🟠 Medium | `04_unified/UNIFIED_profile.sql` | **Survivorship is whole-row: a sparse CIAM record beats a complete legacy record** | `ORDER BY src_priority` always picks the CIAM row, even if `given_name`, `mobile_number` or `birthdate` are empty there and filled in the legacy row. Audiences then lose `First_Name` and `Phone_Number` for people who re-registered in CIAM. | Choose per field: e.g. `COALESCE(MAX(CASE WHEN src_priority = 1 THEN given_name END), MAX(CASE WHEN src_priority = 2 THEN given_name END))`, grouped by unified ID. |
 | C22 | 🟠 Medium | `04_unified/UNIFIED_profile.sql` (`ciam_id`), `06_reporting/Records_CIAM_ByCampaign_CIAMupdate_WithBounces.sql`, `…_OptIn.sql` | **`ciam_id` holds only one cidaas ID per person, but reporting joins on it** | `ciam_id = MAX(cidaas sub)`. A person with two CIAM accounts (now merged by email) keeps only one, so `ON p.ciam_id = u.consumer_id` misses the other account's interactions and **undercounts opt-in volumes**. It also joins on a field that isn't a primary key. `_WithBounces_New` already avoids this by going through `UNIFIED_interaction_*`. | Map interactions through `UNIFIED_interaction_*` (as `_New` does) or through `CIAM_IdentityLink`, not through `ciam_id`. |
@@ -481,7 +480,7 @@ Checks that came back **clean**:
 
 **Identity resolution**
 
-10. **Are the 33 records missing from `CIAM_MatchKeys` NULL-email consumers?** Check with `SELECT COUNT(*) FROM profile WHERE email IS NULL` (and the same on `LEGACY_profile`). If so, `CIAM_MatchKeys_v2` brings them in.
+10. **Were the 33 records missing from `CIAM_MatchKeys` NULL-email consumers?** Check with `SELECT COUNT(*) FROM profile WHERE email IS NULL` (and the same on `LEGACY_profile`). The current `CIAM_MatchKeys` should bring them in on its next run.
 11. ~~**How often do CIAM users change their email?**~~ *Answered:* never. Email is the consumer's identity, so C18 has been downgraded to Low.
 12. **What is the primary key of phase 1 `PDS_IdentityLink`?** PDS consumers can have several emails in `PDS_Communication`, so PDS groups can change in ways CIAM groups can't. If the primary key includes the unified key, duplicate links (as in C18) are possible there.
 13. **Are `UNIFIED_address`, `UNIFIED_extended_profile` and `UNIFIED_interaction_madri` / `_orchardthieves` / `_beamish` planned?** They exist empty, and no CIAM interaction DEs exist for those brands.
