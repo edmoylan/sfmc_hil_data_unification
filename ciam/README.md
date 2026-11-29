@@ -5,6 +5,7 @@ This phase reshapes the unified PDS data from [phase 1](../pds/) into the **CIAM
 - [Background](#background)
 - [Automation and run order](#automation-and-run-order)
 - [Field mappings](#field-mappings)
+- [Identity resolution](#identity-resolution)
 - [Join key: legacy ↔ CIAM](#join-key-legacy--ciam)
 - [Affinity / interests](#affinity--interests)
 - [Consent and suppression](#consent-and-suppression)
@@ -127,6 +128,192 @@ One row per unified consumer. The query inherits the [survivorship logic of `PDS
 
 ---
 
+## Identity resolution
+
+A second automation, **`CIAM_IdentityResolution`**, merges legacy consumers (`LEGACY_profile`) and CIAM consumers (`profile`) into **one person per email**. It then builds unified profile and interaction DEs, CIAM brand audiences and reporting on top.
+
+| | |
+|---|---|
+| Automation | **`CIAM_IdentityResolution`** (30 SQL query activities in 19 steps) |
+| Query folders | `Query/CIAM/Identity Resolution` (steps 1–8), `Query/CIAM/Legacy Data` (`UNIFIED_profile`), `Query/CIAM` (`UNIFIED_interaction_*`), `Query/CIAM/Audience Unification` (audiences), `Query` (reporting), `Query/System` (exclusion list) |
+| DE folders | `CIAM Integration/Identity Resolution`, `CIAM Integration/Unified Data`; CIAM source DEs in `CIAM Integration` |
+| Schedule | Daily, **currently paused**. The last run shown **completed** on 27 Nov 2026. |
+| Depends on | `CIAM_Legacy_Data`, which must run first because step 1 reads `LEGACY_profile` and step 10 reads `LEGACY_interaction_*`. The `01_` prefix of `01_identity_resolution/` was chosen to match the request and does **not** mean it runs before `01_profile/`. |
+
+### Step table
+
+Steps 1–8 live in [`01_identity_resolution/`](01_identity_resolution/) and mirror the [PDS phase 1 algorithm](../pds/01_identity_resolution/), with `consumer_id` in place of `Consumer_Key`. Every activity writes to a DE with the same name as the activity.
+
+| Step | Query | Action | Target DE primary key | What it does |
+|---|---|---|---|---|
+| 1 | `CIAM_MatchKeys` | Overwrite | `consumer_id` + `Match_Key` | `UNION ALL` of `LEGACY_profile` and CIAM `profile`: one row per consumer. `Match_Key` is the normalised email (`LOWER(LTRIM(RTRIM()))`), or `'noemail:' + consumer_id` when there's no usable email. |
+| 2 | `CIAM_InitialIdentity` | Overwrite | `consumer_id` + `Group_ID` | Self-join on `Match_Key`. Each consumer's `group_id` is the lowest `consumer_id` sharing their email. |
+| 3 | `CIAM_MergedIdentities` | Overwrite | `consumer_id` + `Computed_Group` | Follows one more hop (`group_id` of `group_id`) to get `computed_group` |
+| 4 | `CIAM_DistinctGroups` | Overwrite | `Computed_Group` | Distinct groups |
+| 5 | `CIAM_GroupMapping` | Overwrite | *(none)* | Per group, `MIN()` of the existing `unified_consumer_id` and `unified_Date` of its members in `CIAM_IdentityLink` |
+| 6 | `CIAM_AllGroups` | Overwrite | *(none)* | Reuses the existing key, otherwise `CAST(NEWID() AS VARCHAR(36))` |
+| 7 | `CIAM_IdentityLink_Intermediate` | Overwrite | `consumer_id` | Re-maps already-linked consumers to their group's current key and keeps their original date |
+| 8 | `CIAM_IdentityLink` | **Update** | `consumer_id` + `unified_consumer_id` | Intermediate rows plus newly seen consumers. This is the persistent link table. |
+
+Steps 9–19 (downstream of identity resolution) are kept for completeness:
+
+| Step | Query (folder) | Action | Target DE (primary key) | What it does |
+|---|---|---|---|---|
+| 9 | `UNIFIED_profile` ([`04_unified/`](04_unified/)) | Update | `UNIFIED_profile` (`consumer_id`) | One row per unified person from `profile` ∪ `LEGACY_profile`. **The CIAM row wins**, then the most recent `updated_time`. `ciam_id` = `MAX` of the person's cidaas IDs. Consumers with no link keep their source ID. |
+| 10 | `UNIFIED_interaction_heineken` / `_birramoretti` / `_coors` | Update | same name (`interaction_id` + `unified_consumer_id`) | `LEGACY_interaction_<brand>` ∪ CIAM interaction DE(s), re-keyed to the unified ID. Keeps `ciam_id` and `pds_unified_id`. Heineken uses `interaction_greenlight` + `interaction_uncapped`, Birra Moretti `interaction_moretti_experience`, Coors `interaction_coors_2026`. |
+| 11 | `HIL_WebPower_ExclusionList` | Update | same name | **Identical** to [`shared/suppression/HIL_WebPower_ExclusionList.sql`](../shared/suppression/HIL_WebPower_ExclusionList.sql), so it isn't duplicated here |
+| 12 | `HNK` / `BM` / `Coors` `_CIAM_FullAudience_WithOptOuts` ([`05_brand_audiences/a_with_optouts/`](05_brand_audiences/a_with_optouts/)) | Overwrite | same name | One row per **normalised email** (`LOWER(LTRIM(RTRIM()))`, valid-email pattern) from `UNIFIED_profile` ⋈ `UNIFIED_interaction_<brand>`. `Consumer_Key` = SHA-256 of the email. |
+| 13 | `…_CIAM_FullAudience_OptIn_WithBounces` ([`b_…`](05_brand_audiences/b_optin_with_bounces/)) | Overwrite | same name | Requires `CONFIRMED` in OneTrust `IRELANDMARKETING` **and** the brand `_Transformed` table (`EXISTS`) |
+| 14 | `…_CIAM_FullAudience` ([`c_…`](05_brand_audiences/c_final_audience/)) | Overwrite | same name | Stage 13 minus `HIL_WebPower_ExclusionList`. This is the **sendable** audience. |
+| 15 | `Records_CIAM_ByCampaign_PDSupdate`, `Records_CIAM_ByBrand` ([`06_reporting/`](06_reporting/)) | Update | `Records_CIAM_ByCampaign`, `Records_CIAM_ByBrand` | Copies phase 1 `Records_ByCampaign` (top 10,000); `Volume_All` per brand |
+| 16 | `Records_CIAM_ByCampaign_CIAMupdate_All`, `Records_CIAM_ByBrand_WithBounces` | Update | 〃 | CIAM campaigns keyed by SHA-256 of `campaign + '_' + data_sub_campaign`; opt-in-with-bounces volume per brand |
+| 17 | `…_CIAMupdate_WithBounces`, `Records_CIAM_ByBrand_OptIn` | Update | 〃 | |
+| 18 | `…_CIAMupdate_OptIn` | Update | `Records_CIAM_ByCampaign` | |
+| 19 | `…_CIAMupdate_WithBounces_New` | Update | `Records_CIAM_ByCampaign` | Counts each person only against their **first** interaction per brand |
+
+There are **no CIAM audiences or `UNIFIED_interaction_*` queries for Orchard Thieves, Madri or Beamish**. `UNIFIED_interaction_madri`, `_orchardthieves`, `_beamish`, `UNIFIED_address` and `UNIFIED_extended_profile` exist but have 0 rows, and no query fills them. The CIAM `address` and `extended_profile` DEs aren't read by any query.
+
+### Match keys and normalisation
+
+**Business rule: email is the consumer.** Each email belongs to exactly one consumer and never changes. Within each source, every record has its own email, so a group can hold **at most two records**: one legacy and one CIAM record with the same email.
+
+| | CIAM identity resolution (`CIAM_MatchKeys`) | PDS phase 1 (`PDS_MatchKeys`) | CIAM audiences (step 12) |
+|---|---|---|---|
+| Fields matched | **Email only.** No cidaas `sub`, no phone. | Email only | n/a, one row per email |
+| Normalisation | `LOWER(LTRIM(RTRIM()))`, the same as the audiences | `LOWER()` | `LOWER(LTRIM(RTRIM()))` |
+| NULL email | Own identity: `Match_Key = 'noemail:' + consumer_id` | Excluded | Excluded |
+| Blank / whitespace / invalid email | Own identity: `'noemail:' + consumer_id` | Kept as is | Excluded (`LIKE '%_@_%._%'`) |
+| Hashing | None | None | SHA-256 → `Consumer_Key`, same format as phase 1 audiences |
+
+SFMC compares text **case-insensitively** and ignores trailing spaces in `=`. Combined with the normalisation above, the same email always produces the same match key.
+
+Each source record contributes exactly **one** match key: `CIAM_MatchKeys`, `CIAM_InitialIdentity`, `CIAM_MergedIdentities` and `CIAM_IdentityLink` all hold 230,640 rows. A group is therefore simply "the records sharing one email". The **transitive-merge depth** limit of the PDS algorithm (step 3 resolves one extra hop) can't bite. It would matter only if a second match key (phone, cidaas `sub`) were added.
+
+### Consumers without an email
+
+Email is the identity, so a consumer with no usable email (NULL, blank, whitespace-only, or not email-shaped such as `n/a`) **can't be matched to anyone and must be a separate person**. The deployed [`CIAM_MatchKeys.sql`](01_identity_resolution/CIAM_MatchKeys.sql) handles this:
+
+- It gives each such consumer a match key that can never equal a real email or another consumer's key: `'noemail:' + consumer_id`.
+- Steps 2–8 need no special handling. Each of these consumers forms a group of one, gets their own `NEWID()` key in step 6, and keeps it on later runs through `CIAM_IdentityLink`.
+- Downstream, they get their own `UNIFIED_profile` row, and their interactions attach to them. Email audiences still exclude them, because step 12 requires a valid email.
+- To treat only NULL and blank as "no email", and let invalid values match as they are, remove the `NOT LIKE` line.
+
+**What the previous version did** (the version in the screenshots; the DE counts in this README were taken under it, and it is kept in git history):
+- It used the raw email.
+- NULL emails couldn't be written to the NOT NULL `Match_Key`, so those consumers never got a link and `UNIFIED_*` fell back to their source ID. That is the likely cause of the 33 records missing from `CIAM_MatchKeys`.
+- A blank email would have merged every blank-email consumer into one person. **Checked 29 Nov 2026:** `SELECT Match_Key, COUNT(*) FROM CIAM_MatchKeys GROUP BY Match_Key HAVING COUNT(*) > 2` returned **no rows**. No such group exists, so **no cleanup is needed**.
+
+**Post-run checks: ✅ all passed** (run against the current version, 29 Nov 2026):
+1. ✅ `CIAM_MatchKeys`, `CIAM_IdentityLink` and `UNIFIED_profile` grew by roughly the number of NULL-email consumers, and existing groups were unchanged.
+2. ✅ No consumer has more than one link, so the switch to normalised match keys didn't merge any already-keyed records ([C18](#concerns), closed):
+   ```sql
+   SELECT consumer_id, COUNT(*) AS links
+   FROM CIAM_IdentityLink
+   GROUP BY consumer_id
+   HAVING COUNT(*) > 1
+   ```
+3. ✅ `SELECT Match_Key, COUNT(*) FROM CIAM_MatchKeys GROUP BY Match_Key HAVING COUNT(*) > 2` still returns no rows.
+
+Rerun checks 2 and 3 whenever the match-key logic changes.
+
+**Subscriber keys line up across phases.** Phase 1 and CIAM audiences both use `Consumer_Key` = lower-case hex SHA-256 of the lower-cased email. The same person therefore gets the same `Consumer_Key` in both, provided their email has no stray whitespace (CIAM trims, phase 1 doesn't).
+
+### How unified keys are assigned and kept stable
+
+1. **New groups** (no member has a link yet) get `CAST(NEWID() AS VARCHAR(36))` in `CIAM_AllGroups`. That key is written to `CIAM_IdentityLink` in step 8.
+2. **Existing groups:** on the next run, `CIAM_GroupMapping` finds the key through the members' `CIAM_IdentityLink` rows and reuses it (`MIN(unified_consumer_id)` if several).
+3. `CIAM_IdentityLink` uses **Update**, so links persist between runs, and `unified_Date` keeps the date the consumer was first linked.
+
+**Is this the `LEGACY_address` problem?** No. `NEWID()` runs only when no key exists yet, and its result is persisted and reused. Emails are unique and never change, so a group's membership only ever **grows**: a CIAM record joins an existing legacy record, or the other way round. The newcomer has no link yet and simply inherits the existing key. **A person therefore keeps the same unified key on every daily run.** The only way two already-keyed records could end up in one group is a change to how match keys are built. The switch to the normalised `CIAM_MatchKeys` was checked and caused no such merges ([C18](#concerns), closed).
+
+`CIAM_AllGroups` outputs the date as `date_added`, but its DE field is `Unified_Date` (default: current date). The preserved date is therefore discarded, and new link rows get the current date ([C26](#concerns)). Phase 1 `PDS_AllGroups` has the same alias.
+
+### How CIAM identities relate to the PDS `Unified_Consumer_Key`
+
+`CIAM_IdentityLink` is a **cross-source link table that creates a new, third key space**:
+
+```
+PDS Consumer_Key ──PDS_IdentityLink──▶ PDS Unified_Consumer_Key ═ LEGACY_*.consumer_id ─┐
+                                                                                       ├─CIAM_IdentityLink──▶ unified_consumer_id (new GUID)
+cidaas sub ═ profile.consumer_id ─────────────────────────────────────────────────────┘
+```
+
+- `CIAM_IdentityLink.consumer_id` holds **either** a PDS `Unified_Consumer_Key` (legacy rows) **or** a cidaas `sub` (CIAM rows), mixed in one column with **no source flag**.
+- `unified_consumer_id` is generated in `CIAM_AllGroups` and is **neither** a PDS key nor a cidaas ID. `PDS_IdentityLink` is not read or changed.
+- Downstream, `UNIFIED_profile.consumer_id` is the CIAM unified key, or the source ID when a record has no link. `UNIFIED_profile.ciam_id` holds one cidaas `sub`. `UNIFIED_interaction_*` keeps both `ciam_id` and `pds_unified_id`.
+- ⚠️ CIAM audiences have a column called `Unified_Consumer_Key` holding the **CIAM** unified key. Phase 1 audiences have a column with the same name holding the **PDS** key ([C23](#concerns)).
+
+### DE reference
+
+From the DE screenshots (record counts as shown on 29 Nov 2026). 🔑 = primary key; *NN* = not nullable; Text fields show their length. Audience and reporting DEs weren't in the screenshots.
+
+**`CIAM Integration/Identity Resolution`**
+
+| DE | Records | Fields |
+|---|---|---|
+| `CIAM_MatchKeys` | 230,640 | 🔑 `consumer_id` Text(254) NN · 🔑 `Match_Key` Text(254) NN |
+| `CIAM_InitialIdentity` | 230,640 | 🔑 `consumer_id` Text(254) NN · 🔑 `Group_ID` Text(254) NN |
+| `CIAM_MergedIdentities` | 230,640 | 🔑 `consumer_id` Text(254) NN · 🔑 `Computed_Group` Text(254) NN |
+| `CIAM_DistinctGroups` | 226,202 | 🔑 `Computed_Group` Text(254) NN |
+| `CIAM_GroupMapping` | 226,202 | `computed_group` Text(254) · `existing_unified_consumer_id` Text(254) · `Unified_Date` Date. **No primary key.** |
+| `CIAM_AllGroups` | 226,202 | `computed_group` Text(254) · `unified_consumer_id` Text(254) · `Unified_Date` Date (default *Current date*). **No primary key.** |
+| `CIAM_IdentityLink_Intermediate` | 230,634 | 🔑 `consumer_id` Text(254) NN · `unified_consumer_id` Text(254) NN · `Unified_Date` Date |
+| `CIAM_IdentityLink` | 230,640 | 🔑 `consumer_id` Text(254) NN · 🔑 `unified_consumer_id` Text(254) NN · `Unified_Date` Date |
+
+**`CIAM Integration`** (CIAM source DEs)
+
+| DE | Records | Fields |
+|---|---|---|
+| `profile` | 6,679 | 🔑 `consumer_id` Text(255) NN · `created_time` Date NN · `updated_time` Date · `given_name`, `family_name`, `middle_name`, `email` Text(255) · `email_verified` Boolean · `mobile_number` Text(255) · `mobile_number_verified` Boolean · `locale` Text(255) · `birthdate` Date · `one_trust_token` Text(255) |
+| `extended_profile` | 1 | 🔑 `consumer_id` Text(255) NN · `gender`, `legal_age` Text(255) |
+| `address` | 6,376 | 🔑 `address_id` Text(255) NN · `consumer_id` Text(255) NN · `type`, `address_line_1`, `address_line_2`, `postal_code`, `city`, `state`, `district`, `country` Text(255) |
+| `interaction_uncapped` | 3,244 | 🔑 `interaction_id` Text(255) NN · `consumer_id`, `brand`, `opco`, `campaign` Text(255) · `interaction_time` Date · `created_time` Date NN · `data_end_date`, `data_start_date`, `data_event_name`, `data_event_location`, `data_event_date`, `data_submission_id`, `data_submission_time`, `data_source`, `data_sub_campaign`, `data_webpage_url`, `data_interests`, `external_id` Text(255) |
+| `interaction_greenlight` | 2,073 | Same fields as `interaction_uncapped` (`external_id` listed third) |
+| `interaction_moretti_experience` | 2,451 | Same fields as `interaction_uncapped` |
+| `interaction_coors_2026` | 287 | Same fields as `interaction_uncapped` |
+
+**`CIAM Integration/Unified Data`**
+
+| DE | Records | Fields |
+|---|---|---|
+| `UNIFIED_profile` | 226,203 | 🔑 `consumer_id` Text(255) NN, then the same fields as `profile` (all nullable, `created_time` included) + `ciam_id` Text(255) |
+| `UNIFIED_interaction_heineken` | 343,308 | 🔑 `interaction_id` Text(255) NN · 🔑 `unified_consumer_id` Text(255) NN, then the `interaction_*` fields (`created_time` nullable) + `ciam_id`, `pds_unified_id` Text(255) |
+| `UNIFIED_interaction_birramoretti` | 155,948 | Same as `UNIFIED_interaction_heineken` |
+| `UNIFIED_interaction_coors` | 166,071 | Same as `UNIFIED_interaction_heineken` |
+| `UNIFIED_interaction_madri` / `_orchardthieves` / `_beamish` | 0 / 0 / 0 | Same as `UNIFIED_interaction_heineken`. **No query fills these.** |
+| `UNIFIED_extended_profile` | 0 | 🔑 `consumer_id` Text(255) NN · `gender`, `legal_age` Text(255). **No query fills this.** |
+| `UNIFIED_address` | 0 | 🔑 `address_id` Text(255) NN · 🔑 `consumer_id` Text(255) NN, then the `address` fields. **No query fills this.** |
+
+**Count checks**
+
+| Check | Result |
+|---|---|
+| `MatchKeys` = `InitialIdentity` = `MergedIdentities` = `IdentityLink` = 230,640 | ✅ One match key and one link per consumer. No duplicate links yet. |
+| `DistinctGroups` = `GroupMapping` = `AllGroups` = 226,202 | ✅ About 4,400 records were merged into someone else's group |
+| `IdentityLink_Intermediate` 230,634 vs `IdentityLink` 230,640 | ✅ 6 consumers were new on that run |
+| `profile` 6,679 + `LEGACY_profile` 223,994 = 230,673 vs `MatchKeys` 230,640 (previous version) | ✅ **Resolved.** 33 records were missing under the previous `CIAM_MatchKeys`; they were NULL-email consumers that couldn't be stored. The current version includes them (post-run check 1, 29 Nov 2026). |
+| No `Match_Key` shared by more than 2 records (query run 29 Nov 2026) | ✅ No blank-email "super group". Consistent with the rule that each email is one consumer (at most one legacy + one CIAM record). |
+| `UNIFIED_profile` 226,203 vs 226,202 groups | ⚠️ One extra row. Consistent with Update never deleting rows for retired keys ([C20](#concerns)). |
+| `UNIFIED_interaction_coors` 166,071 = 165,784 legacy + 287 CIAM | ✅ Exact |
+| `UNIFIED_interaction_heineken` 343,308 vs 337,993 + 2,073 + 3,244 = 343,310 | ✅ Within 2 |
+| `UNIFIED_interaction_birramoretti` 155,948 vs 153,528 + 2,451 = 155,979 | ⚠️ 31 fewer. Possibly `interaction_id` overlaps between sources (the `ROW_NUMBER` keeps one). Snapshot dates also differ. |
+
+### Transcription notes
+
+The folder contained `.sql` exports as well as screenshots. Every line visible in a screenshot matches its export exactly, so the exports were copied byte for byte rather than retyped, and **no `[UNREADABLE]` markers were needed**.
+
+- **Fully verified against the screenshots** (the whole query was visible): the three `…_CIAM_FullAudience` queries, `Records_CIAM_ByCampaign_PDSupdate`, and 7 of the 8 identity-resolution queries.
+- **`CIAM_MatchKeys.sql`** holds the **currently deployed** version (normalised email, `'noemail:'` identities). The screenshots show the previous version, which is kept in git history.
+- **Partly verified.** The screenshots show only lines 1–17/18, so the remaining lines come **from the export alone**:
+  - `UNIFIED_profile` and the three `UNIFIED_interaction_*` queries.
+  - The three `_WithOptOuts` queries. Line 15 is also cut off on the right; the export shows it ends `AS Consumer_Key,`.
+  - The three `_OptIn_WithBounces` queries.
+  - `Records_CIAM_ByBrand`, `_WithBounces` and `_OptIn`.
+  - The four `Records_CIAM_ByCampaign_CIAMupdate_*` queries. Line 11 is cut off on the right in three of them.
+- **Fixes** are saved as `_v2.sql` next to the originals, which are left untouched.
+
+---
+
 ## Join key: legacy ↔ CIAM
 
 **`consumer_id` in every `LEGACY_*` DE is the PDS `Unified_Consumer_Key`** from `PDS_IdentityLink`. It is a GUID generated by `NEWID()` in phase 1 (`PDS_AllGroups`) and kept stable across runs. **It is not a cidaas `sub` / user ID.**
@@ -138,7 +325,7 @@ Nothing in this SQL maps PDS unified keys to cidaas IDs. As things stand:
 - A legacy consumer who later registers in CIAM will exist **twice**: once under the PDS key and once under their cidaas `sub`.
 - Phase 1 audiences use yet another key: their `Consumer_Key` column is the **SHA-256 hash of the email**, with `Unified_Consumer_Key` alongside.
 
-Whether a crosswalk (PDS unified key ↔ cidaas `sub`) will exist, and who builds it, is an [open question](#open-questions).
+**Update:** `CIAM_IdentityResolution` now builds this crosswalk. `CIAM_IdentityLink` maps both PDS unified keys and cidaas `sub`s to a new `unified_consumer_id`, matched on email. See [Identity resolution](#identity-resolution).
 
 ---
 
@@ -236,7 +423,7 @@ These are risks of data loss, wrong audiences, consent / GDPR problems, or broke
 | C2 | 🔴 High | All of `ciam/` | **Consent is not carried into the CIAM format** | Legacy profiles exist in CIAM shape with **no consent, consent date, consent source or `one_trust_token`**. An audience built from `LEGACY_profile` alone, the obvious way to "use legacy data like CIAM data", would ignore opt-outs. That is a GDPR / ePrivacy risk. | Add a `LEGACY_consent` query from `PDS_Unified_Consent_Event`. Keep the channel, purpose, status, **date and source**, and map brand codes explicitly. Until then, document that every legacy audience **must** join OneTrust `_Transformed` and `HIL_WebPower_ExclusionList`. |
 | C3 | 🔴 High | `02_interactions/*`, `03_address_and_extended_profile/*` (Update) | **Deletions never propagate (GDPR erasure)** | Update DEs only insert or update rows, never delete. Consumers erased in PDS, or merged into another unified key, keep their interactions, addresses and gender in `LEGACY_*` indefinitely. After the PDS purge, SFMC is the only copy and has **no erasure process**. The extra ~390k interaction rows suggest stale rows are already there. | Define an erasure process for legacy DEs, e.g. a deletion-request DE plus periodic rebuilds. Consider Overwrite (guarded per C1) instead of Update for these DEs, so each run reflects the source exactly. Reconcile the current interaction counts. |
 | C4 | 🔴 High | `02_interactions/*` and phase 1 `pds/02_unified_tables/PDS_Unified_Website_Engagament.sql` | **`created_time` reads `Load_Date`, which the unified table doesn't output** | Either `created_time` is always NULL, or the query fails with an invalid-column error, which would stop the step. It is a possible contributor to the errored run. | Add `w.Load_Date` to the phase 1 `PDS_Unified_Website_Engagament` query (and DE). Alternatively, map `created_time` from a field that exists. |
-| C5 | 🟠 Medium | `LEGACY_*` `consumer_id`; no crosswalk | **Legacy and CIAM IDs can't be joined** | `consumer_id` is the PDS unified GUID and the CIAM DEs presumably use the cidaas `sub`. Both are UUIDs, so a join on `consumer_id` returns nothing without any error. People in both systems appear twice (wrong counts, duplicate sends). | Build a crosswalk DE (PDS unified key ↔ cidaas `sub`) on normalised email, and phone once aligned. Consider an `id_source` column so the two ID spaces can't be confused. |
+| C5 | 🟠 Medium | `LEGACY_*` `consumer_id` | **Legacy and CIAM IDs can't be joined directly** (*partly resolved*: `CIAM_IdentityLink` now provides the crosswalk, but see C19 and C32) | `consumer_id` is the PDS unified GUID and the CIAM DEs presumably use the cidaas `sub`. Both are UUIDs, so a join on `consumer_id` returns nothing without any error. People in both systems appear twice (wrong counts, duplicate sends). | Build a crosswalk DE (PDS unified key ↔ cidaas `sub`) on normalised email, and phone once aligned. Consider an `id_source` column so the two ID spaces can't be confused. |
 | C6 | 🟠 Medium | `01_profile/LEGACY_profile.sql` | **Email and phone formats may not match CIAM** | Legacy email is lower-cased but **not trimmed**, and no hash is carried; CIAM casing and normalisation are unknown. Legacy mobile has `+` stripped and no country code (e.g. `087xxxxxxx` vs `+35387xxxxxxx`). Mismatches break the only practical join key and duplicate people across systems. | Compare on `LOWER(LTRIM(RTRIM(email)))` on **both** sides. Normalise mobile to E.164 in `LEGACY_profile`. Confirm the CIAM formats. |
 | C7 | 🟠 Medium | `02_interactions/LEGACY_interaction_heineken.sql` | **Heineken interactions without a campaign are labelled `uncapped`** | `LOWER(NULL) LIKE '%greenlight%'` is not true, so engagements with no campaign, or a campaign that isn't Greenlight, fall into `ELSE 'uncapped'`. Uncapped audiences and counts get inflated. | Add `WHEN ca.Campaign_Name IS NULL THEN NULL` (or an explicit list of Uncapped campaign names) before the `ELSE`. |
 | C8 | 🟠 Medium | `02_interactions/*` | **Possible duplicate `interaction_id` from a one-to-many join** | If `PDS_Campaign` has more than one row per `Campaign_Key` (with different names), the `GROUP BY ca.Campaign_Name` produces several rows with the same `interaction_id`. That causes a primary-key violation, so the query errors. | Join to a de-duplicated campaign subquery (`SELECT Campaign_Key, MAX(Campaign_Name) … GROUP BY Campaign_Key`). |
@@ -250,11 +437,40 @@ These are risks of data loss, wrong audiences, consent / GDPR problems, or broke
 | C16 | 🟡 Low | `03_address_and_extended_profile/LEGACY_address.sql` | **`address_id` depends on `Consumer_Key`'s data type** | `HASHBYTES` gives different results for `varchar` and `nvarchar` input. If the column type of `PDS_Unified_Consumer_Address.Consumer_Key` ever changes, every `address_id` changes and the DE duplicates once. | Leave as is, but don't change the DE field type. Optionally make the input explicit with `CONVERT(varchar(36), Consumer_Key)` in a future change. |
 | C17 | 🟡 Low | `03_address_and_extended_profile/LEGACY_extended_profile.sql` | **Gender and Boolean values aren't mapped** | PDS `Gender` and `Is_Verified` values are passed through untouched. If they don't match CIAM's vocabulary (e.g. `M` vs `male`, `Y` vs `true`), filters across legacy and CIAM give inconsistent results. | Confirm the CIAM value sets and add CASE mappings. |
 
+### Identity resolution concerns (`CIAM_IdentityResolution`)
+
+| # | Priority | File(s) | Concern | Why it matters | Recommended fix |
+|---|---|---|---|---|---|
+| C18 | ✅ Closed | `CIAM_IdentityLink` DE (primary key `consumer_id` + `unified_consumer_id`, Update), `01_identity_resolution/CIAM_GroupMapping.sql`, `CIAM_IdentityLink_Intermediate.sql` | **Two already-keyed records merging would leave duplicate links** (*closed 29 Nov 2026*) | Emails are unique and never change, so in normal running a group only gains members without a key. The only trigger was the switch to normalised match keys, and the post-run duplicate-link check found **no consumer with more than one link**. The mechanism still exists: because the link table's primary key includes `unified_consumer_id`, a future change to match-key logic that merged keyed records would add a second link row and make step 7 fail. | No action needed. Rerun the duplicate-link check in [Consumers without an email](#consumers-without-an-email) after any future change to match-key logic. Optional hardening: make `consumer_id` alone the primary key of `CIAM_IdentityLink`. |
+| C19 | ✅ Resolved | `01_identity_resolution/CIAM_MatchKeys.sql` | **Consumers without a usable email** (*resolved by the current `CIAM_MatchKeys`*) | The previous version used the raw email. NULL-email consumers couldn't be stored, so they were left out of identity resolution (likely the 33 missing records), and blank emails would have merged into one person (none found, 29 Nov 2026). The deployed query now normalises emails and gives each consumer without a usable email their own identity (`'noemail:' + consumer_id`). | Run the checks in [Consumers without an email](#consumers-without-an-email) after the next run. |
+| C20 | 🟠 Medium | `04_unified/UNIFIED_profile.sql` (Update, primary key `consumer_id`), `04_unified/UNIFIED_interaction_*.sql` (Update, primary key `interaction_id` + `unified_consumer_id`) | **Key changes leave stale profile rows and duplicate interactions** | When a person's unified key changes (rare, since emails are fixed; see C18), new rows are inserted under the new key and the old ones are **never removed**. Interactions are then counted twice, "ghost" profiles stay in `UNIFIED_profile` (already 226,203 rows vs 226,202 groups), and first-interaction dates and person counts in reporting are inflated. As with C3, **deletions never propagate**: a consumer erased in CIAM or PDS stays in `UNIFIED_*` indefinitely. Audiences de-duplicate by email, which limits duplicate sends but not wrong counts. | Make `interaction_id` alone the primary key of `UNIFIED_interaction_*` (plus a source column if IDs could collide across sources). Alternatively, switch `UNIFIED_*` to Overwrite with a row-count guard (C1). Add an erasure process, and reconcile current counts. |
+| C21 | 🟠 Medium | `04_unified/UNIFIED_profile.sql` | **Survivorship is whole-row: a sparse CIAM record beats a complete legacy record** | `ORDER BY src_priority` always picks the CIAM row, even if `given_name`, `mobile_number` or `birthdate` are empty there and filled in the legacy row. Audiences then lose `First_Name` and `Phone_Number` for people who re-registered in CIAM. | Choose per field: e.g. `COALESCE(MAX(CASE WHEN src_priority = 1 THEN given_name END), MAX(CASE WHEN src_priority = 2 THEN given_name END))`, grouped by unified ID. |
+| C22 | 🟠 Medium | `04_unified/UNIFIED_profile.sql` (`ciam_id`), `06_reporting/Records_CIAM_ByCampaign_CIAMupdate_WithBounces.sql`, `…_OptIn.sql` | **`ciam_id` holds only one cidaas ID per person, but reporting joins on it** | `ciam_id = MAX(cidaas sub)`. A person with two CIAM accounts (now merged by email) keeps only one, so `ON p.ciam_id = u.consumer_id` misses the other account's interactions and **undercounts opt-in volumes**. It also joins on a field that isn't a primary key. `_WithBounces_New` already avoids this by going through `UNIFIED_interaction_*`. | Map interactions through `UNIFIED_interaction_*` (as `_New` does) or through `CIAM_IdentityLink`, not through `ciam_id`. |
+| C23 | 🟠 Medium | `05_brand_audiences/*` vs phase 1 `pds/03_brand_audiences/*` | **`Unified_Consumer_Key` means different things in PDS and CIAM audiences** | In phase 1 audiences it is the **PDS** unified key; in CIAM audiences it is the **CIAM** unified key. A join or union across the two on this column silently matches nothing or mixes key spaces. | Rename the CIAM column (e.g. `CIAM_Unified_Consumer_Key`), or document it clearly. Join PDS and CIAM audiences on `Consumer_Key` (email hash), which is consistent across both. |
+| C24 | 🟠 Medium | `05_brand_audiences/a_with_optouts/HNK_CIAM_FullAudience_WithOptOuts.sql` | **Heineken `Brand_Code` is derived from the latest interaction's `brand`** | BM and Coors hard-code their brand code, but HNK maps `i.brand` through a CASE with `ELSE i.brand`. A CIAM Greenlight or Uncapped interaction whose `brand` isn't exactly `heineken` produces a raw value instead of `B0001`. Reporting that joins on `Brand_Code = 'B0001'` then **drops those people** from opt-in counts. | Deploy [`HNK_CIAM_FullAudience_WithOptOuts_v2.sql`](05_brand_audiences/a_with_optouts/HNK_CIAM_FullAudience_WithOptOuts_v2.sql) (hard-codes `'B0001'`, everything else unchanged). |
+| C25 | 🟠 Medium | `01_identity_resolution/*` (steps 1–7 Overwrite) | **PDS cutoff freezes legacy identities rather than wiping them** | If `LEGACY_profile` is emptied at cutoff (C1), steps 1–7 rebuild from CIAM `profile` alone. `CIAM_IdentityLink` and `UNIFIED_*` are Update, so legacy rows **survive but stop updating**. A legacy consumer who later registers in CIAM no longer matches their legacy record, gets a **new key**, and ends up with two `UNIFIED_profile` rows (audiences de-duplicate by email, but counts and key choice drift). Frozen legacy rows also can't be erased (C3). | Snapshot `LEGACY_profile` before cutoff and point step 1 at the snapshot. Add an SFMC Verification activity that stops the automation if `LEGACY_profile` drops below a row threshold. |
+| C26 | 🟡 Low | `01_identity_resolution/CIAM_AllGroups.sql` | **`date_added` alias doesn't match the DE field `Unified_Date`** | The preserved group date from `GroupMapping` is discarded. `Unified_Date` falls back to the DE default (current date), so step 8 dates new members of existing groups "today". This is harmless today but misleading. Phase 1 has the same alias. | Decide which date is intended. Either alias it `AS Unified_Date`, or drop the `COALESCE`. Not changed here, because the right behaviour is a product decision. |
+| C27 | 🟡 Low | `CIAM_GroupMapping`, `CIAM_AllGroups` DEs | **No primary key on tables that are joined on `computed_group`** | Steps 6–8 join these on `computed_group` without an index. That's fine at 226k rows, but timeout risk grows with volume, or immediately if a large blank-email group ever forms (C19). | Make `computed_group` the primary key of both DEs. |
+| C28 | 🟡 Low | `05_brand_audiences/b_*`, `c_*` | **`Consent_Status` is selected but never filled** | Stage a doesn't output it, so it is always empty, the same as phase 1 after the consent removal. | Drop it from stages b/c or populate it deliberately. |
+| C29 | 🟡 Low | `06_reporting/Records_CIAM_ByBrand*.sql` | **Brand report mixes sources and omits Beamish** | HNK/BM/Coors come from CIAM audiences, while Orchard Thieves and Madri come from **phase 1 PDS-only** audience DEs, which go stale after cutoff. Beamish is missing entirely. | Build CIAM audiences for OT, Madri and Beamish, or label the report clearly. |
+| C30 | 🟡 Low | `05_brand_audiences/a_with_optouts/*` | **OpCo values are inconsistent** | HNK defaults NULL to `'IE001OC'`, BM/Coors pass it through, and legacy rows carry `'ie01'`. | Agree one OpCo code and map it consistently. |
+| C31 | 🟡 Low | `06_reporting/Records_CIAM_ByCampaign_CIAMupdate_All.sql` | **`Volume_All` counts cidaas accounts, not people** | `COUNT(DISTINCT u.consumer_id)` uses the cidaas ID, while the opt-in stages count unified people, so the funnel stages aren't comparable. | Count unified IDs through `UNIFIED_interaction_*`. |
+| C32 | 🟡 Low | `CIAM_IdentityLink` DE | **Mixed ID spaces without a source flag** | `consumer_id` holds both PDS keys and cidaas IDs, both UUID-shaped, so you can't tell which system a link came from. | Add an `id_source` column (`PDS` / `CIAM`) in step 1 and carry it through. |
+
+Checks that came back **clean**:
+- No `NEWID()` / time-based value is regenerated each run into an Update primary key; `NEWID()` runs only for new groups and is persisted.
+- **Key stability:** emails are unique and never change, so a group only gains members without a key, and each person keeps the same unified key on every run.
+- **No blank-email merge today:** no `Match_Key` is shared by more than 2 records (checked 29 Nov 2026).
+- No multi-column OR filters, and no `ROW_NUMBER()` ordered on CASE expressions.
+- The CIAM layer uses real Date fields, so there's no text-date sorting beyond what `LEGACY_*` inherits (C12).
+- One-to-many joins in audiences and `UNIFIED_*` are de-duplicated with `ROW_NUMBER()`.
+
 ---
 
 ## Open questions
 
-1. **cidaas ID ↔ PDS key.** Will CIAM DEs use the cidaas `sub` as `consumer_id`? Is there, or will there be, a crosswalk to the PDS `Unified_Consumer_Key`? If not, is email the agreed match key?
+1. ~~**cidaas ID ↔ PDS key.**~~ *Answered by `CIAM_IdentityResolution`:* CIAM DEs use the cidaas `sub` as `consumer_id`, and `CIAM_IdentityLink` maps it and the PDS key to a new `unified_consumer_id`, matched on email.
+   - Still open: should the cidaas `sub` or phone become additional match keys?
 2. **What happens to the PDS source DEs in SFMC at cutoff?** Do they freeze, or does the final export overwrite them with empty or partial data? (This determines the severity of C1.)
 3. **`Load_Date`.** Does the `PDS_Unified_Website_Engagament` DE have a `Load_Date` field, so the column exists but is never filled, or does the interaction query error?
 4. **Why did the last run error?** The run history should show which activity failed.
@@ -263,3 +479,12 @@ These are risks of data loss, wrong audiences, consent / GDPR problems, or broke
 7. **Consent in CIAM format.** Should legacy consent be reshaped into a CIAM consent DE, or will audiences always use OneTrust + the exclusion list?
 8. **Is `LEAST()` / `GREATEST()` supported** by the SFMC query engine for this account? They are recent T-SQL functions. The DE has data, but it may have been loaded by an earlier version of the query.
 9. **Should affinities without an `Engagement_Key`** be represented anywhere in the CIAM format?
+
+**Identity resolution**
+
+10. ~~**Were the 33 records missing from `CIAM_MatchKeys` NULL-email consumers?**~~ *Answered:* yes. The current `CIAM_MatchKeys` brought them in (post-run check 1, 29 Nov 2026).
+11. ~~**How often do CIAM users change their email?**~~ *Answered:* never. Email is the consumer's identity. C18 was downgraded and then closed after the post-run checks passed.
+12. **What is the primary key of phase 1 `PDS_IdentityLink`?** PDS consumers can have several emails in `PDS_Communication`, so PDS groups can change in ways CIAM groups can't. If the primary key includes the unified key, duplicate links (as in C18) are possible there.
+13. **Are `UNIFIED_address`, `UNIFIED_extended_profile` and `UNIFIED_interaction_madri` / `_orchardthieves` / `_beamish` planned?** They exist empty, and no CIAM interaction DEs exist for those brands.
+14. **Why is `CIAM_IdentityResolution` paused**, and is it meant to run daily after `CIAM_Legacy_Data`?
+15. **Which `Unified_Date` is intended** for new members of an existing group: the group's original date, or the day they joined (C26)?
